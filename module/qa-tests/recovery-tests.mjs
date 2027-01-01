@@ -72,4 +72,23 @@ export async function runRecoveryTests({ test, assert, createActor }) {
     await majin.update({ "system.combatState.recovery.useSpeciesPhases": false, "system.combatState.recovery.phasesRequired": 5 });
     assert(game.dbzf.recoverySettings(majin).phasesRequired === 5, "Opting out should restore the manual cadence", { actual: game.dbzf.recoverySettings(majin).phasesRequired });
   });
+
+  await test("A small heal at negative HITs does not jump to 0", async () => {
+    const actor = await createActor("DBZF QA Negative Heal");
+    await actor.update({ "system.resources.hits.value": -500 });
+    const heal = (mode, value) => actor.createEmbeddedDocuments("Item", [{ name: "QA Heal", type: "trait", system: {
+      effects: [{ enabled: true, target: "resources.hits.value", mode, value }] } }]).then(([item]) => game.dbzf.boosts.applyItemInstantHeals(actor, item));
+    await heal("add", 50);
+    assert(actor.system.resources.hits.value === -450, "+50 at -500 should be -450", { actual: actor.system.resources.hits.value });
+    await heal("multiply", 2);
+    assert(actor.system.resources.hits.value === -450, "A heal must never push HITs lower", { actual: actor.system.resources.hits.value });
+  });
+
+  await test("Giant Namekian switches Namekian regeneration off", async () => {
+    const actor = await createActor("DBZF QA Giant Namekian");
+    await actor.createEmbeddedDocuments("Item", [{ name: "Namekian", type: "species", system: { active: true, regenerationMode: "namekian" } }]);
+    assert(game.dbzf.recoverySettings(actor).phasesRequired === 1, "Namekians recover every Phase");
+    await actor.update({ "system.transformation.selected": "giantNamekian" });
+    assert(game.dbzf.recoverySettings(actor).phasesRequired === 4, "Giant form should use normal recovery", { actual: game.dbzf.recoverySettings(actor).phasesRequired });
+  });
 }

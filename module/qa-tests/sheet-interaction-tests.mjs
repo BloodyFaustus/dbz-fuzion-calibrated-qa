@@ -142,4 +142,32 @@ export async function runSheetInteractionTests({ test, assert, createActor, crea
     assert(actor.system.resources.hits.value === hitsBefore + 100, "Current HITs should heal by 100", { before: hitsBefore, after: actor.system.resources.hits.value });
     assert(actor.system.resources.ki.value === kiBefore - 10, "Should spend the effect's 1% Ki cost", { before: kiBefore, after: actor.system.resources.ki.value });
   });
+
+  await test("Deleting an item from the sheet asks first", async () => {
+    const actor = await createActor("DBZF QA Delete Confirm");
+    const [item] = await actor.createEmbeddedDocuments("Item", [{ name: "QA Keep Me", type: "trait" }]);
+    await actor.sheet.render({ force: true });
+    const ask = async answer => {
+      actor.sheet.element.querySelector(`[data-action="item-delete"][data-item-id="${item.id}"]`).click();
+      let button;
+      for (let i = 0; i < 60 && !button; i++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        const dialog = [...foundry.applications.instances.values()].find(app => app.title?.includes("QA Keep Me") && app.element?.querySelector('[data-action="yes"]'));
+        button = dialog?.element.querySelector(`[data-action="${answer}"]`);
+      }
+      assert(!!button, "A confirmation should open");
+      button.click();
+      // Wait for it to close, or the next question could find this dialog instead of its own.
+      for (let i = 0; i < 60 && button.isConnected; i++) await new Promise(resolve => setTimeout(resolve, 50));
+      await new Promise(resolve => setTimeout(resolve, 100));
+    };
+    try {
+      await ask("no");
+      assert(actor.items.has(item.id), "Answering No must keep the item");
+      await ask("yes");
+      assert(!actor.items.has(item.id), "Answering Yes should delete it");
+    } finally {
+      await actor.sheet.close();
+    }
+  });
 }

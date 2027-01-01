@@ -51,4 +51,22 @@ export async function runGmToolsTests({ test, assert }) {
     assert(has("Frieza", 530000), "Frieza First Form 530000 canon row missing");
     assert(has("Goku", 150000000), "Goku Super Saiyan 150000000 canon row missing");
   });
+
+  await test("GM panel buttons run once however often it re-renders", async () => {
+    const panel = await game.dbzfGmTools.openPanel();
+    const warn = ui.notifications.warn;
+    let warnings = 0;
+    ui.notifications.warn = () => { warnings += 1; };
+    try {
+      await panel.render({ force: true });
+      await panel.render({ force: true });
+      panel.element.querySelector('[data-action="dry-run"]').click();
+      for (let i = 0; i < 60 && !panel.result; i++) await new Promise(resolve => setTimeout(resolve, 50));
+      assert(!!panel.result, "Dry run should report a result");
+      assert(warnings === 0, "One click must run one handler", { actual: warnings });
+    } finally {
+      ui.notifications.warn = warn;
+      await panel.close();
+    }
+  });
 }

@@ -174,7 +174,7 @@ export async function runDataModelTests({ test, assert, createActor, createItem 
 
     // Documents written INTO a pack keep the unlinked default, so several copies of one stored
     // NPC still get their own HITs and Ki. This is the GM Tools seeder's path.
-    const pack = await CompendiumCollection.createCompendium({ type: "Actor", label: "QA Link Pack" });
+    const pack = await foundry.documents.collections.CompendiumCollection.createCompendium({ type: "Actor", label: "QA Link Pack" });
     const stored = await pack.importDocument(new Actor.implementation({ name: "QA Packed", type: "character" }));
     assert(stored.prototypeToken.actorLink === false,
       "An actor stored in a compendium must stay unlinked", { actual: stored.prototypeToken.actorLink });

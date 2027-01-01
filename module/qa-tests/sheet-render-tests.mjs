@@ -29,7 +29,7 @@ export async function runSheetRenderTests({ test, assert, createActor }) {
     await actor.update({ "system.biography": "<p>bio</p>", "system.notes": "<p>notes</p>" });
     const sheet = actor.sheet;
     await sheet.render(true);
-    sheet.element.querySelector('[data-action="tab"][data-tab="bio"]')?.click();
+    sheet.element.querySelector('[data-action="show-tab"][data-tab="bio"]')?.click();
     await new Promise(resolve => setTimeout(resolve, 150));
 
     const editors = Array.from(sheet.element.querySelectorAll(".dbzf-bio-stack prose-mirror"))

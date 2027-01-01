@@ -62,4 +62,22 @@ export async function runXpTests({ test, assert, createActor }) {
     dialog.element.remove();
     foundry.applications.instances.delete(dialog.id);
   });
+
+  await test("Fight XP counts each unlinked copy of one NPC", async () => {
+    const hero = await createActor("QA XP Hero");
+    const npc = await createActor("QA XP Horde");
+    const scene = await Scene.create({ name: "DBZF QA XP Scene" });
+    const targets = game.user.targets;
+    try {
+      const data = (await npc.getTokenDocument({ x: 0, y: 0, actorLink: false })).toObject();
+      const heroData = (await hero.getTokenDocument({ x: 0, y: 0, actorLink: true })).toObject();
+      const tokens = await scene.createEmbeddedDocuments("Token", [data, data, data, heroData, heroData]);
+      Object.defineProperty(game.user, "targets", { value: new Set(tokens.map(token => ({ actor: token.actor, _drawTargetArrows() {} }))), configurable: true, writable: true });
+      const report = await game.dbzf.openXpEncounterTool();
+      assert(report.sides.b.length === 4, "Three copies plus one linked hero", { actual: report.sides.b.length });
+    } finally {
+      game.user.targets = targets;
+      await scene.delete();
+    }
+  });
 }

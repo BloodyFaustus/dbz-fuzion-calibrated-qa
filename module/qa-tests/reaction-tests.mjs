@@ -308,4 +308,164 @@ export async function runReactionTests({ test, assert, createActor }) {
     const over = await game.dbzf.reactions.rollRaiseCharacteristic(actor, { characteristic: "physical", points: 999 });
     assert(over === null, "Cannot raise a characteristic beyond its own value");
   });
+
+  await test("Quick Charge refuses before spending anything it cannot use", async () => {
+    const android = await createActor("DBZF QA Limited Android");
+    await android.createEmbeddedDocuments("Item", [{ name: "Android", type: "species", system: { active: true, kiChargeMode: "androidLimited" } }]);
+    assert(await game.dbzf.reactions.rollQuickCharge(android) === null, "A limited android cannot Quick Charge");
+    assert(android.system.combatState.reactionAvailable, "The Reaction must not be wasted");
+    const spent = await createActor("DBZF QA No Reaction");
+    await spent.update({ "system.combatState.reactionAvailable": false });
+    assert(await game.dbzf.reactions.rollQuickCharge(spent, { combined: true }) === null, "Power + Quick needs a Reaction");
+    assert(spent.system.combatState.actionAvailable, "The Action must not be wasted");
+  });
+
+  await test("Counterblast carries the technique's embedded qualities and their Ki cost", async () => {
+    const actor = await createActor("DBZF QA Counter Embedded");
+    await actor.update({ "system.resources.battlePower.value": 100000, "system.resources.ki.value": 100000 });
+    const [technique] = await actor.createEmbeddedDocuments("Item", [{ name: "QA Counter", type: "technique", system: {
+      attackType: "power", embeddedQualities: [{ name: "Burn", key: "burn", rating: 3, costKi: true }] } }]);
+    // An unreachable DC always fails, so the combined blast backlashes onto the actor.
+    const expected = 100000 - (10 * 5000) - actor.system.skills.power.total - 30;
+    await game.dbzf.reactions.rollCounterblast(actor, { dc: 5000, incomingDamage: 500, techniqueId: technique.id });
+    assert(actor.system.combatState.activeConditions.some(c => c.key === "burn" && c.rating === 3), "Embedded Burn 3 should land");
+    assert(actor.system.resources.ki.value === expected, "Embedded Burn 3 should cost 30 Ki", { actual: actor.system.resources.ki.value, expected });
+  });
+
+  // A Ki attack card: Homing and Burn, with known damage so the results are easy to read.
+  const attackCard = async (name, qualities = "Homing 2; Burn 2; Deadly 1") => {
+    const attacker = await createActor(name);
+    await game.dbzf.rollAttack(attacker, "power", { consumeAction: false, qualities });
+    const message = game.messages.contents.at(-1);
+    await message.setFlag("dbz-fuzion-calibrated", "attack.rawDamage", 200);
+    return message;
+  };
+  const applicationsFor = (message, actor) => (message.getFlag("dbz-fuzion-calibrated", "applications") ?? []).filter(app => app.targetUuid === actor.uuid);
+
+  await test("A failed Reaction applies the attack card with its qualities, once", async () => {
+    for (const roll of ["rollDeflect", "rollBlock", "rollParry", "rollNullify"]) {
+      const message = await attackCard("QA Card Attacker");
+      const actor = await createActor("QA Card Defender");
+      await actor.update({ "system.resources.hits.value": 1000, "system.resources.tempHits.value": 0 });
+      const expected = 1000 - (200 - Math.max(0, actor.system.resources.defense.value - 10));
+      await game.dbzf.reactions[roll](actor, { dc: 9999, messageId: message.id, autoApply: true });
+      assert(actor.system.resources.hits.value === expected, `${roll}: Deadly 1 should lower Defense by 10`, { actual: actor.system.resources.hits.value, expected });
+      assert(actor.system.combatState.activeConditions.some(c => c.key === "burn" && c.rating === 2), `${roll}: Burn 2 should land`);
+      assert(applicationsFor(message, actor).length === 1, `${roll}: the card should be marked as applied`);
+
+      await game.dbzf.applyChatDamage(message, { targetActor: actor });
+      assert(actor.system.resources.hits.value === expected, `${roll}: the card must not hit twice`);
+      await game.dbzf.combatState.resetPhase(actor);
+      const held = actor.system.resources.hits.value;
+      assert(await game.dbzf.reactions[roll](actor, { dc: 9999, messageId: message.id, autoApply: true }) === null, `${roll}: an applied card should be refused`);
+      assert(actor.system.combatState.reactionAvailable && actor.system.resources.hits.value === held, `${roll}: refusing must not spend the Reaction`);
+    }
+  });
+
+  await test("A stopped attack card cannot be applied afterwards", async () => {
+    const message = await attackCard("QA Stop Attacker");
+    const actor = await createActor("QA Stop Defender");
+    const hits = actor.system.resources.hits.value;
+    await game.dbzf.reactions.rollDeflect(actor, { dc: 0, messageId: message.id, autoApply: true });
+    assert(applicationsFor(message, actor)[0]?.negatedBy === "Deflect", "The card should record the Deflect");
+    await game.dbzf.applyChatDamage(message, { targetActor: actor });
+    assert(actor.system.resources.hits.value === hits, "A deflected attack must not land later");
+  });
+
+  await test("Nullify and Area halves reduce the attack card's damage", async () => {
+    const message = await attackCard("QA Nullify Attacker", "Area 1");
+    const actor = await createActor("QA Nullify Defender");
+    await actor.update({ "system.resources.hits.value": 1000, "system.resources.tempHits.value": 0 });
+    const result = await game.dbzf.reactions.rollNullify(actor, { dc: 0, messageId: message.id, areaSecondary: true, autoApply: true });
+    assert(result.damageApplication.preDeflectionRawDamage === 100, "Area should halve 200 first", { actual: result.damageApplication.preDeflectionRawDamage });
+    assert(result.damageApplication.rawDamage === Math.max(0, 100 - result.barrier), "Then the barrier subtracts", { actual: result.damageApplication.rawDamage, barrier: result.barrier });
+  });
+
+  await test("Ki Barrier refuses an applied card before spending Ki", async () => {
+    const message = await attackCard("QA Barrier Attacker");
+    const actor = await createActor("QA Barrier Defender");
+    await actor.update({ "system.resources.battlePower.value": 1000, "system.resources.ki.value": 500, "system.skills.power.rank": 10 });
+    await game.dbzf.applyChatDamage(message, { targetActor: actor });
+    const result = await game.dbzf.reactions.rollKiBarrier(actor, { dice: 5, incomingDamageDice: 5, incomingDamage: 200, messageId: message.id });
+    assert(result === null && actor.system.resources.ki.value === 500 && actor.system.combatState.reactionAvailable, "Nothing should be spent", { ki: actor.system.resources.ki.value });
+  });
+
+  await test("Reaction dialogs fill in from the attack card", async () => {
+    const message = await attackCard("QA Dialog Attacker");
+    const attack = message.getFlag("dbz-fuzion-calibrated", "attack");
+    const actor = await createActor("QA Dialog Defender");
+    assert(attack.homingTotal >= 6 && attack.homingTotal <= 36, "Homing 2 is six extra dice", { actual: attack.homingTotal });
+    const open = async openDialog => {
+      const done = openDialog(actor);
+      let dialog;
+      for (let i = 0; i < 60 && !dialog; i++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        dialog = [...foundry.applications.instances.values()].find(app => app.element?.querySelector('[name="attackIndex"]'));
+      }
+      return { dialog, done, field: name => dialog.element.querySelector(`[name="${name}"]`) };
+    };
+    const block = await open(game.dbzf.reactions.openBlockDialog);
+    assert(Number(block.field("dc").value) === attack.attackTotal - attack.homingTotal, "Homing only counts against Evasion", { actual: block.field("dc").value });
+    assert(Number(block.field("incomingDamage").value) === 200 && block.field("incomingDamage").disabled, "Damage comes from the card");
+    block.field("attackIndex").value = "manual";
+    block.field("attackIndex").dispatchEvent(new Event("change"));
+    assert(!block.field("incomingDamage").disabled, "Manual entry should unlock the damage field");
+    await block.dialog.close();
+    await block.done;
+
+    const deflect = await open(game.dbzf.reactions.openDeflectDialog);
+    assert(Number(deflect.field("dc").value) === attack.attackTotal - attack.homingTotal, "Deflect ignores Homing", { actual: deflect.field("dc").value });
+    deflect.field("dc").value = 9999;
+    deflect.dialog.element.querySelector('[data-action="yes"]').click();
+    const result = await deflect.done;
+    assert(result.success === false && result.damageApplication?.conditionsApplied.some(c => c.key === "burn"), "Submitting should land the card's Burn");
+    assert(applicationsFor(message, actor).length === 1, "Submitting should mark the card");
+  });
+
+  await test("Counterblast answers the attack card and sends the blast back to its attacker", async () => {
+    const attacker = await createActor("QA Counter Card Attacker");
+    await attacker.update({ "system.resources.hits.value": 100000, "system.resources.tempHits.value": 0 });
+    await game.dbzf.rollAttack(attacker, "power", { consumeAction: false, qualities: "Homing 1; Burn 2",
+      embeddedQualities: [{ name: "Burn", key: "burn", rating: 1 }] });
+    const message = game.messages.contents.at(-1);
+    await message.setFlag("dbz-fuzion-calibrated", "attack.rawDamage", 200);
+    const attack = message.getFlag("dbz-fuzion-calibrated", "attack");
+    const make = async name => {
+      const actor = await createActor(name);
+      await actor.update({ "system.resources.battlePower.value": 1000000, "system.resources.ki.value": 1000000,
+        "system.resources.hits.value": 100000, "system.resources.tempHits.value": 0 });
+      return actor;
+    };
+
+    const winner = await make("QA Counter Card Winner");
+    const done = game.dbzf.reactions.openCounterblastDialog(winner);
+    let dialog;
+    for (let i = 0; i < 60 && !dialog; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      dialog = [...foundry.applications.instances.values()].find(app => app.element?.querySelector('[name="incomingQualities"]'));
+    }
+    const field = name => dialog.element.querySelector(`[name="${name}"]`);
+    assert(Number(field("dc").value) === attack.attackTotal - attack.homingTotal, "Homing should not count", { actual: field("dc").value });
+    assert(Number(field("incomingDamage").value) === 200, "Damage should come from the card", { actual: field("incomingDamage").value });
+    assert(/Burn 3/.test(field("incomingQualities").value), "Typed and embedded Burn should both count", { actual: field("incomingQualities").value });
+    field("dc").value = 0;
+    dialog.element.querySelector('[data-action="yes"]').click();
+    const won = await done;
+    assert(won.success && won.outcome.resultTargetUuid === attacker.uuid, "Success should hit the card's attacker", { actual: won.outcome.resultTargetName });
+    assert(attacker.system.resources.hits.value < 100000, "The attacker should take the combined blast");
+    assert(attacker.system.combatState.activeConditions.some(c => c.key === "burn" && c.rating === 3), "The attacker should catch their own Burn 3");
+    assert(applicationsFor(message, winner)[0]?.negatedBy === "Counterblast", "The card should be settled for the winner");
+    await game.dbzf.applyChatDamage(message, { targetActor: winner });
+    assert(winner.system.resources.hits.value === 100000, "A countered attack must not land later");
+
+    const loser = await make("QA Counter Card Loser");
+    const lost = await game.dbzf.reactions.rollCounterblast(loser, { dc: 5000, incomingDamage: 200, areaSecondary: true, messageId: message.id });
+    assert(lost.outcome.incomingDamage === 100, "An Area secondary target faces half the damage", { actual: lost.outcome.incomingDamage });
+    const hits = loser.system.resources.hits.value;
+    assert(hits < 100000 && applicationsFor(message, loser).length === 1, "Failure should backlash and settle the card");
+    await game.dbzf.combatState.resetPhase(loser);
+    const ki = loser.system.resources.ki.value;
+    assert(await game.dbzf.reactions.rollCounterblast(loser, { dc: 1, messageId: message.id }) === null, "A settled card should be refused");
+    assert(loser.system.resources.ki.value === ki && loser.system.combatState.reactionAvailable, "Refusing must not spend anything");
+  });
 }

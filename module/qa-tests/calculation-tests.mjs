@@ -315,4 +315,21 @@ export async function runCalculationTests({ test, assert, createActor }) {
     assert(read("50%(hitsTotal)") === Math.round(sys.resources.hits.max / 2),
       "A percentage of hitsTotal should resolve", { actual: read("50%(hitsTotal)") });
   });
+
+  await test("A boost that raises max Ki lets the extra Ki be held", async () => {
+    const actor = await createActor("DBZF QA Ki Raise");
+    await actor.update({ "system.resources.battlePower.value": 1000 });
+    const [boost] = await actor.createEmbeddedDocuments("Item", [{ name: "QA BP Boost", type: "trait", system: {
+      active: true, effects: [{ enabled: true, target: "resources.battlePower.effective", mode: "multiply", value: 2 }] } }]);
+    await game.dbzf.setChargedKi(actor, 1800);
+    assert(actor.system.resources.ki.value === 1800, "Charged Ki should reach the raised cap", { actual: actor.system.resources.ki.value });
+    await boost.update({ "system.active": false });
+    assert(actor.system.resources.ki.value === 1000, "Losing the boost should cap it again", { actual: actor.system.resources.ki.value });
+  });
+
+  await test("Multiply and Percent formulas keep their decimals", async () => {
+    assert(game.dbzf.effectValue({ mode: "multiply", valueFormula: "1.5" }, {}) === 1.5, "x1.5 must not become x2");
+    assert(game.dbzf.effectValue({ mode: "percent", valueFormula: "12.5%" }, {}) === 12.5, "12.5% must not become 13%");
+    assert(game.dbzf.effectValue({ mode: "add", valueFormula: "1.5" }, {}) === 2, "Flat bonuses stay whole numbers");
+  });
 }

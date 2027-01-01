@@ -156,6 +156,10 @@ export async function runAttackDialogTests({ test, assert, createActor }) {
     assert(ratings.multi === 3, "Multi rating parse failed");
     assert(game.dbzf.homingAttackBonusDice("Homing 2", { attackType: "power", defenseType: "evasion" }) === 6, "Homing evasion bonus failed");
     assert(game.dbzf.homingAttackBonusDice("Homing 2", { attackType: "power", defenseType: "deflect" }) === 0, "Homing should not apply vs Deflect");
+    assert(game.dbzf.homingAttackBonusDice("Homing 2", { attackType: "weapon", defenseType: "evasion" }) === 6, "Homing must apply to Weapon attacks");
+    assert(game.dbzf.homingAttackBonusDice("Homing 2", { attackType: "weapon", defenseType: "deflect" }) === 0, "Weapon Homing should not apply vs Deflect");
+    assert(game.dbzf.homingAttackBonusDice("Homing 2", { attackType: "fighting", defenseType: "evasion" }) === 6, "Homing must apply to Fighting attacks");
+    assert(game.dbzf.homingAttackBonusDice("Homing 2", { attackType: "fighting", defenseType: "deflect" }) === 0, "Fighting Homing should not apply vs Deflect");
   });
 
   await test("damage application: Defense up front, then Temp HITs then current HITs, Deadly bypass", async () => {
@@ -493,6 +497,13 @@ export async function runAttackDialogTests({ test, assert, createActor }) {
     assert(result.damageRoll.total === result.damage.total, "Display roll total should match the summed pool", { display: result.damageRoll.total, pool: result.damage.total });
   });
 
+  await test("A Homing weapon rolls its bonus attack dice", async () => {
+    const actor = await createActor("DBZF QA Homing Weapon");
+    const [weapon] = await actor.createEmbeddedDocuments("Item", [{ name: "QA Homing Rifle", type: "weapon", system: { damageDice: 4, qualities: "Homing 2" } }]);
+    const result = await game.dbzf.rollAttack(actor, "weapon", { weaponId: weapon.id, consumeAction: false });
+    assert(result.attackDiceResults.length === 9, "Weapon with Homing 2 should roll 3 + 6 attack dice", { actual: result.attackDiceResults.length });
+  });
+
   await test("Attack roll exposes individual d6 results including Homing bonus dice", async () => {
     const actor = await createActor("QA Attack Dice");
     await actor.update({
@@ -509,5 +520,48 @@ export async function runAttackDialogTests({ test, assert, createActor }) {
     const homing = await game.dbzf.rollAttack(actor, "power", { consumeAction: false, qualities: "Homing 2", defenseType: "evasion" });
     assert(homing.attackDiceResults.length === 9, "Homing 2 should add 6 bonus attack dice (3 + 6)", { actual: homing.attackDiceResults.length });
     assert(homing.attackDiceResults.every(die => die >= 1 && die <= 6), "Each attack die should be a valid d6 result");
+  });
+
+  await test("Homing adds attack dice to Fighting, Body and custom attacks", async () => {
+    const actor = await createActor("DBZF QA Homing Any");
+    await actor.update({ "system.customSkills": [{ name: "Magic", rank: 5, linkedCharacteristic: "mental", value: 0, total: 0 }] });
+    for (const type of ["fighting", "body", "custom"]) {
+      const result = await game.dbzf.rollAttack(actor, type, { consumeAction: false, customSkillIndex: 0, qualities: "Homing 2" });
+      assert(result.attackDiceResults.length === 9, `Homing 2 should add 6 dice to ${type}`, { actual: result.attackDiceResults.length });
+    }
+  });
+
+  await test("Ki past the damage dice cap is not charged", async () => {
+    const actor = await createActor("DBZF QA Ki Cap");
+    await actor.update({ "system.resources.battlePower.value": 5000, "system.resources.ki.value": 5000 });
+    const cap = actor.system.skills.fighting.total;
+    await game.dbzf.rollAttack(actor, "fighting", { consumeAction: false, kiSpent: 4000 });
+    const attack = game.messages.contents.at(-1).getFlag("dbz-fuzion-calibrated", "attack");
+    assert(attack.kiDamageDice === cap, "Ki dice should cap at the skill total", { actual: attack.kiDamageDice });
+    assert(actor.system.resources.ki.value === 5000 - (cap * 10), "Only Ki that bought dice should be spent", { actual: actor.system.resources.ki.value });
+  });
+
+  await test("Multi control attacks land their condition", async () => {
+    const actor = await createActor("DBZF QA Multi Seal");
+    const result = await game.dbzf.applyDamageToTarget(actor, 200, { qualities: "Sealing 2; Multi 2" });
+    assert(result.effectsOnly === true, "Sealing should still deal no damage");
+    assert(actor.system.combatState.activeConditions.some(c => c.key === "sealed"), "Multi must not swallow the Sealing condition");
+  });
+
+  await test("One barrier covers a Multi attack only once", async () => {
+    const actor = await createActor("DBZF QA Multi Barrier");
+    for (let i = 0; i < 6; i++) {
+      const result = await game.dbzf.applyDamageToTarget(actor, 1000, { qualities: "Multi 9", kiDeflection: { blocked: 1000, formula: "", result: "" } });
+      const later = result.multi.hits.slice(1);
+      assert(result.multi.hits[0].effectiveDamage === 0, "The barrier should stop the first strike");
+      assert(later.every(hit => hit.rawDamage === hit.preDeflectionRawDamage), "A spent barrier must not block later strikes");
+      assert(result.kiDeflection.blocked === 1000, "The card should report the whole barrier", { actual: result.kiDeflection.blocked });
+    }
+  });
+
+  await test("Technique costs accept thousands separators", async () => {
+    const actor = await createActor("DBZF QA Comma Cost");
+    const [technique] = await actor.createEmbeddedDocuments("Item", [{ name: "QA Comma", type: "technique", system: { kiCostRaw: "1,870 + 10" } }]);
+    assert(technique.system.kiCostResolved === 1880, "1,870 + 10 should cost 1880", { actual: technique.system.kiCostResolved });
   });
 }
